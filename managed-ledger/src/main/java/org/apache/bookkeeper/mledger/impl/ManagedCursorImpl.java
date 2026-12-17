@@ -5254,7 +5254,9 @@ public class ManagedCursorImpl implements ManagedCursor {
         }
 
         isDirty = false;
-        asyncMarkDelete(lastMarkDeleteEntry.newPosition, lastMarkDeleteEntry.properties, new MarkDeleteCallback() {
+        // A concurrent mark-delete can replace the entry between reads of its position and properties.
+        MarkDeleteEntry entry = lastMarkDeleteEntry;
+        asyncMarkDelete(entry.newPosition, entry.properties, new MarkDeleteCallback() {
             @Override
             public void markDeleteComplete(Object ctx) {
                 log.debug("Flushed dirty mark-delete position");
