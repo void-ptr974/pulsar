@@ -630,11 +630,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                     .attr("rc", BKException.getMessage(rc))
                                     .log("Opened ledger");
                             if (rc == BKException.Code.OK) {
-                                boolean retainHandle = State.Terminated.equals(state);
-                                if (retainHandle) {
-                                    currentLedger = lh;
-                                }
-                                ledgers.compute(id, (ledgerId, oldInfo) -> {
+                                LedgerInfo recoveredInfo = ledgers.compute(id, (ledgerId, oldInfo) -> {
                                     LedgerInfo info = new LedgerInfo();
                                     if (oldInfo != null) {
                                         info.copyFrom(oldInfo);
@@ -644,6 +640,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                     return info.setEntries(lh.getLastAddConfirmed() + 1)
                                             .setSize(lh.getLength()).setTimestamp(clock.millis());
                                 });
+                                boolean retainHandle = State.Terminated.equals(state);
+                                if (retainHandle) {
+                                    // A terminated managed ledger keeps this ledger as its current one.
+                                    currentLedgerEntries = recoveredInfo.getEntries();
+                                    currentLedgerSize = recoveredInfo.getSize();
+                                    currentLedger = lh;
+                                }
                                 if (managedLedgerInterceptor != null) {
                                     CompletableFuture<Void> interceptorResult = FutureUtil.supplySafely(
                                             () -> managedLedgerInterceptor.onManagedLedgerLastLedgerInitialize(

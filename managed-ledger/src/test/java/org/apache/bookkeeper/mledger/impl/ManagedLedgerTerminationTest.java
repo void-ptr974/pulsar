@@ -52,6 +52,7 @@ import org.apache.bookkeeper.mledger.AsyncCallbacks.TerminateCallback;
 import org.apache.bookkeeper.mledger.Entry;
 import org.apache.bookkeeper.mledger.ManagedCursor;
 import org.apache.bookkeeper.mledger.ManagedCursor.FindPositionConstraint;
+import org.apache.bookkeeper.mledger.ManagedCursor.IndividualDeletedEntries;
 import org.apache.bookkeeper.mledger.ManagedLedger;
 import org.apache.bookkeeper.mledger.ManagedLedgerConfig;
 import org.apache.bookkeeper.mledger.ManagedLedgerException;
@@ -203,6 +204,39 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         reopened.close();
     }
 
+    @Test(timeOut = 20000)
+    public void skipIntoLastLedgerAfterReopeningTerminatedLedger() throws Exception {
+        String name = "terminated-skip-into-last-ledger";
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig());
+        config.setMaxEntriesPerLedger(3);
+        config.setMinimumRolloverTime(0, TimeUnit.MILLISECONDS);
+        ManagedLedger ledger = factory.open(name, config);
+        Position firstInLastLedger;
+        try {
+            ledger.openCursor("c");
+            for (int i = 0; i < 3; i++) {
+                ledger.addEntry(new byte[1]);
+            }
+            firstInLastLedger = ledger.addEntry(new byte[10]);
+            ledger.addEntry(new byte[10]);
+            ledger.terminate();
+        } finally {
+            ledger.close();
+        }
+
+        @Cleanup
+        ManagedLedgerImpl reopened = (ManagedLedgerImpl) factory.open(name, config);
+        @Cleanup
+        ManagedCursor cursor = reopened.openCursor("c");
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(5);
+        cursor.skipEntries(4, IndividualDeletedEntries.Exclude);
+        assertThat(cursor.getMarkDeletedPosition()).isEqualTo(firstInLastLedger);
+        assertThat(cursor.getNumberOfEntriesInBacklog(true)).isEqualTo(1);
+        assertThat(reopened.getEstimatedBacklogSize(firstInLastLedger)).isEqualTo(10);
+        assertThat(reopened.getCurrentLedgerEntries()).isEqualTo(2);
+        assertThat(reopened.getCurrentLedgerSize()).isEqualTo(20);
+    }
+
     @DataProvider(name = "cursorDurability")
     public Object[][] cursorDurability() {
         return new Object[][] {{true}, {false}};
@@ -226,6 +260,8 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         assertTrue(reopened.isTerminated());
         // Recovery discards the empty data ledger and creates no new ledger after termination.
         assertTrue(reopened.getLedgersInfo().isEmpty());
+        assertThat(reopened.getCurrentLedgerEntries()).isZero();
+        assertThat(reopened.getCurrentLedgerSize()).isZero();
 
         AtomicBoolean ledgerPredicateInvoked = new AtomicBoolean();
         CompletableFuture<Position> ledgerPosition = reopened.asyncFindPosition(entry -> {
