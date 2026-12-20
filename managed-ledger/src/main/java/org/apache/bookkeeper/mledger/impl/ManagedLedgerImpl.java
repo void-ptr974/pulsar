@@ -1250,23 +1250,30 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             // Write into lastLedger
             addOperation.setLedger(currentLedger);
             addOperation.setTimeoutTriggered(currentLedgerTimeoutTriggered);
-
-            ++currentLedgerEntries;
-            currentLedgerSize += addOperation.data.readableBytes();
-
-            log.debug().attr("ledgerId", currentLedger.getId())
-                    .attr("entries", currentLedgerEntries).log("Write into current ledger");
-
-            if (currentLedgerIsFull()) {
-                log.debug().attr("ledgerId", currentLedger.getId()).log("Closing current ledger");
-                // This entry will be the last added to current ledger
-                addOperation.setCloseWhenDone(true);
-                STATE_UPDATER.set(this, State.ClosingLedger);
-            }
             addOperation.initiate();
         }
         // mark add entry activity
         lastAddEntryTimeMs = System.currentTimeMillis();
+    }
+
+    // Called under the managed ledger lock, after payload processing and before BookKeeper can complete the add.
+    // An add rejected by the interceptor never gets the callback that would close a full ledger.
+    void recordLedgerWrite(OpAddEntry op, int storedSize) {
+        int entrySize = op.data.readableBytes();
+        ++currentLedgerEntries;
+        currentLedgerSize += entrySize;
+
+        log.debug().attr("ledgerId", currentLedger.getId())
+                .attr("entries", currentLedgerEntries).log("Write into current ledger");
+
+        if (currentLedgerIsFull() && STATE_UPDATER.compareAndSet(this, State.LedgerOpened, State.ClosingLedger)) {
+            log.debug().attr("ledgerId", currentLedger.getId()).log("Closing current ledger");
+            op.setCloseWhenDone(true);
+        }
+        // Preserve the rollover check against the original entry size, then account for the processed payload.
+        if (storedSize != entrySize) {
+            currentLedgerSize += storedSize - entrySize;
+        }
     }
 
     protected void afterFailedAddEntry(int numOfMessages) {
@@ -2762,21 +2769,13 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
         // Process all the pending addEntry requests
         for (OpAddEntry op : pendingAddEntries) {
-            ++currentLedgerEntries;
-            currentLedgerSize += op.data.readableBytes();
-
             log.debug().attr("op", op).log("Sending");
-
-            if (currentLedgerIsFull()) {
-                STATE_UPDATER.set(this, State.ClosingLedger);
-                op.setCloseWhenDone(true);
-                op.initiateAfterOpen(opened);
+            op.initiateAfterOpen(opened);
+            if (state != State.LedgerOpened) {
                 log.debug().attr("ledgerId", currentLedger.getId())
                         .attr("queueSize", pendingAddEntries.size())
                         .log("Stop writing into ledger");
                 break;
-            } else {
-                op.initiateAfterOpen(opened);
             }
         }
     }

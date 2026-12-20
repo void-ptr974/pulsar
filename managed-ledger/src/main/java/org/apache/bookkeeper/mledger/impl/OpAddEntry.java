@@ -166,7 +166,6 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
             long payloadStart = 0;
             long payloadEnd = 0;
             if (ml.getManagedLedgerInterceptor() != null) {
-                long originalDataLen = data.readableBytes();
                 try {
                     payloadStart = PublishTrace.now(trace);
                     payloadProcessorHandle = ml.getManagedLedgerInterceptor()
@@ -185,17 +184,14 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
                 }
                 if (payloadProcessorHandle != null) {
                     duplicateBuffer = payloadProcessorHandle.getProcessedPayload();
-                    // If data len of entry changes, correct "dataLength" and "currentLedgerSize".
-                    if (originalDataLen != duplicateBuffer.readableBytes()) {
-                        this.dataLength = duplicateBuffer.readableBytes();
-                        this.ml.currentLedgerSize += (dataLength - originalDataLen);
-                    }
+                    dataLength = duplicateBuffer.readableBytes();
                     payloadEnd = PublishTrace.now(trace);
                 }
             }
             if (trace != null) {
                 traceAttempt = trace.beginWrite(payloadStart, payloadEnd, payloadProcessorHandle != null);
             }
+            ml.recordLedgerWrite(this, dataLength);
             ledger.asyncAddEntry(duplicateBuffer, this, addOpCount);
         } else {
             log.warn().attr("managedLedger", ml.getName())
