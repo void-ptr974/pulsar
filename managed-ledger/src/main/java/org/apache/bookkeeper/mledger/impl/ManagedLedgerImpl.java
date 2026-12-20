@@ -247,6 +247,9 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     private volatile long entriesAddedCounter = 0;
     // Held to update entriesAddedCounter and lastConfirmedEntry as one when an entry is added
     private final StampedLock lastPositionAndCounterLock = new StampedLock();
+    // Bytes counted through lastConfirmedEntry in its ledger, guarded by lastPositionAndCounterLock.
+    // currentLedgerSize also includes writes that BookKeeper may never confirm.
+    private long confirmedLedgerSize;
 
     static final AtomicLongFieldUpdater<ManagedLedgerImpl> NUMBER_OF_ENTRIES_UPDATER = AtomicLongFieldUpdater
             .newUpdater(ManagedLedgerImpl.class, "numberOfEntries");
@@ -2011,8 +2014,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     failTerminationClose(result, createManagedLedgerException(rc));
                 } else {
                     synchronized (ManagedLedgerImpl.this) {
-                        lastConfirmedEntry = PositionFactory.create(lh.getId(), lh.getLastAddConfirmed());
-                        updateClosedLedgerInfo(lh, lh.getLastAddConfirmed(), false);
+                        updateClosedLedgerInfo(lh, false);
                         terminationPositionReady = true;
                     }
                     storeTerminatedPosition(result);
@@ -2054,9 +2056,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     adopted = true;
                     currentLedger = recovered;
                     terminationLedgerCloseFailed = false;
-                    long lastAddConfirmed = recovered.getLastAddConfirmed();
-                    lastConfirmedEntry = PositionFactory.create(ledgerId, lastAddConfirmed);
-                    updateClosedLedgerInfo(recovered, lastAddConfirmed, false);
+                    updateClosedLedgerInfo(recovered, false);
                     terminationPositionReady = true;
                 }
             }
@@ -2832,7 +2832,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     .log("Successfully opened ledger to check the last add confirmed"
                             + " position when the ledger was concurrently modified"
                             + " (the ledger may be closed by auto-replication)");
-            ledgerClosed(currentLedger, lh.getLastAddConfirmed());
+            ledgerClosed(currentLedger, lh);
             closeConcurrentlyModifiedLedger(currentLedger);
         } else {
             log.error().attr("ledgerId", currentLedger.getId())
@@ -2869,17 +2869,18 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         }, null);
     }
 
-    synchronized void ledgerClosed(final LedgerHandle lh) {
-        ledgerClosed(lh, null);
+    void ledgerClosed(final LedgerHandle lh) {
+        ledgerClosed(lh, lh);
     }
 
     // //////////////////////////////////////////////////////////////////////
     // Private helpers
 
-    synchronized void ledgerClosed(final LedgerHandle lh, Long lastAddConfirmed) {
+    // A recheck can supply a recovered handle. Use the original handle to identify the rollover,
+    // and read both the final position and length from the recovered handle in that case.
+    private synchronized void ledgerClosed(LedgerHandle writeHandle, LedgerHandle closedLedger) {
         final State state = STATE_UPDATER.get(this);
-        LedgerHandle currentLedger = this.currentLedger;
-        if (currentLedger == lh && (state == State.ClosingLedger || state == State.LedgerOpened)) {
+        if (currentLedger == writeHandle && (state == State.ClosingLedger || state == State.LedgerOpened)) {
             STATE_UPDATER.set(this, State.ClosedLedger);
         } else if (state == State.Closed) {
             // The managed ledger close drains pending adds after the rollover callback.
@@ -2900,7 +2901,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             return;
         }
 
-        updateClosedLedgerInfo(lh, lastAddConfirmed, true);
+        updateClosedLedgerInfo(closedLedger, true);
 
         trimConsumedLedgersInBackground();
 
@@ -2909,10 +2910,14 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         createLedgerAfterClosed();
     }
 
-    private void updateClosedLedgerInfo(final LedgerHandle lh, Long lastAddConfirmed, boolean removeEmptyLedger) {
-        long entriesInLedger = lastAddConfirmed != null ? lastAddConfirmed + 1 : lh.getLastAddConfirmed() + 1;
+    private void updateClosedLedgerInfo(LedgerHandle lh, boolean removeEmptyLedger) {
+        long entriesInLedger = lh.getLastAddConfirmed() + 1;
+        long size = lh.getLength();
+        currentLedgerEntries = entriesInLedger;
+        currentLedgerSize = size;
         log.debug().attr("ledgerId", lh.getId()).attr("entries", entriesInLedger).log("Ledger has been closed");
         if (entriesInLedger > 0) {
+            reconcileClosedLedger(lh.getId(), entriesInLedger, size);
             ledgers.compute(lh.getId(), (ledgerId, oldInfo) -> {
                 LedgerInfo info = new LedgerInfo();
                 if (oldInfo != null) {
@@ -2920,12 +2925,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 } else {
                     info.setLedgerId(ledgerId);
                 }
-                return info.setEntries(entriesInLedger).setSize(lh.getLength()).setTimestamp(clock.millis());
+                return info.setEntries(entriesInLedger).setSize(size).setTimestamp(clock.millis());
             });
         } else if (removeEmptyLedger) {
             // The last ledger was empty, so we can discard it
             ledgers.remove(lh.getId());
             mbean.startDataLedgerDeleteOp();
+        } else {
+            // Termination keeps an empty final ledger as its boundary.
+            lastConfirmedEntry = PositionFactory.create(lh.getId(), -1);
         }
     }
 
@@ -6443,19 +6451,50 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         return slowestCursor == null ? null : slowestCursor.getMarkDeletedPosition();
     }
 
-    /**
-     * Counts an added entry and makes it the last confirmed entry, as one update for
-     * {@link #getLastPositionAndCounter()}. The other updates of {@code lastConfirmedEntry} leave the counter
-     * unchanged, so they don't take the lock.
-     */
-    void updateLastPositionAndCounter(Position addedEntry) {
+    void updateLastPositionAndCounter(Position addedEntry, int size) {
         long stamp = lastPositionAndCounterLock.writeLock();
         try {
-            ENTRIES_ADDED_COUNTER_UPDATER.incrementAndGet(this);
-            lastConfirmedEntry = addedEntry;
+            // A close during termination can account for an add before its callback runs. Shadow writes
+            // use source positions and may legitimately arrive behind the source's last confirmed entry.
+            Position previous = lastConfirmedEntry;
+            if (addedEntry.compareTo(previous) <= 0 && ownsLedgerData()) {
+                return;
+            }
+            confirmedLedgerSize = addedEntry.getLedgerId() == previous.getLedgerId()
+                    ? confirmedLedgerSize + size : size;
+            recordConfirmedEntries(addedEntry, 1, size);
         } finally {
             lastPositionAndCounterLock.unlockWrite(stamp);
         }
+    }
+
+    /**
+     * BookKeeper can confirm writes whose callbacks timed out. Count the missing suffix before retrying
+     * the pending adds, so a cursor opened during rollover sees the same position and count.
+     */
+    private void reconcileClosedLedger(long ledgerId, long entries, long size) {
+        long stamp = lastPositionAndCounterLock.writeLock();
+        try {
+            Position previous = lastConfirmedEntry;
+            boolean sameLedger = previous.getLedgerId() == ledgerId;
+            long counted = sameLedger ? previous.getEntryId() + 1 : 0;
+            if (entries > counted) {
+                long countedSize = sameLedger ? confirmedLedgerSize : 0;
+                confirmedLedgerSize = size;
+                recordConfirmedEntries(PositionFactory.create(ledgerId, entries - 1), entries - counted,
+                        size - countedSize);
+            }
+        } finally {
+            lastPositionAndCounterLock.unlockWrite(stamp);
+        }
+    }
+
+    // Called under the write lock to publish the position and its counter together.
+    private void recordConfirmedEntries(Position lastEntry, long entries, long bytes) {
+        NUMBER_OF_ENTRIES_UPDATER.addAndGet(this, entries);
+        TOTAL_SIZE_UPDATER.addAndGet(this, bytes);
+        ENTRIES_ADDED_COUNTER_UPDATER.addAndGet(this, entries);
+        lastConfirmedEntry = lastEntry;
     }
 
     /**
