@@ -84,6 +84,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.BadVersionException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedByAnotherWriterException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedException;
+import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerInterceptException;
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.Position;
@@ -1002,6 +1003,73 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
 
         Position p4 = ledger.addEntry("entry-4".getBytes());
         assertEquals(p4.getLedgerId(), currentLedger.getId());
+    }
+
+    @Test(timeOut = 20000)
+    public void testPayloadFailureAtRollover() throws Exception {
+        ManagedLedgerInterceptor interceptor = mock(ManagedLedgerInterceptor.class);
+        IllegalStateException failure = new IllegalStateException("Failed to process the second entry");
+        when(interceptor.processPayloadBeforeLedgerWrite(any(), any()))
+                .thenReturn(null).thenThrow(failure).thenReturn(null);
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2);
+        config.setManagedLedgerInterceptor(interceptor);
+        @Cleanup ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("payload-failure", config);
+
+        Position first = ledger.addEntry(new byte[3]);
+        assertThatThrownBy(() -> ledger.addEntry(new byte[5]))
+                .isInstanceOf(ManagedLedgerInterceptException.class).hasCause(failure);
+        assertEquals(ledger.getState(), ManagedLedgerImpl.State.LedgerOpened);
+        // A second add rejected while the interceptor is fenced must not consume the last slot either.
+        assertThatThrownBy(() -> ledger.addEntry(new byte[7]))
+                .isInstanceOf(ManagedLedgerInterceptException.class).hasCause(failure);
+        assertEquals(ledger.getState(), ManagedLedgerImpl.State.LedgerOpened);
+        assertEquals(ledger.getPendingAddEntriesCount(), 0);
+        assertEquals(ledger.getCurrentLedgerEntries(), 1L);
+        assertEquals(ledger.getCurrentLedgerSize(), 3L);
+
+        ledger.unfenceForInterceptorException();
+        Position retry = ledger.addEntry(new byte[5]);
+        assertEquals(retry.getLedgerId(), first.getLedgerId());
+        assertEquals(retry.getEntryId(), 1L);
+        Position next = ledger.addEntry(new byte[7]);
+        assertNotEquals(next.getLedgerId(), first.getLedgerId());
+        assertEquals(next.getEntryId(), 0L);
+    }
+
+    @Test(timeOut = 20000)
+    public void testPayloadFailureWhileResendingPendingAdds() throws Exception {
+        ManagedLedgerInterceptor interceptor = mock(ManagedLedgerInterceptor.class);
+        IllegalStateException failure = new IllegalStateException("Failed to process a queued entry");
+        when(interceptor.processPayloadBeforeLedgerWrite(any(), any()))
+                .thenReturn(null).thenThrow(failure).thenReturn(null);
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(1);
+        config.setManagedLedgerInterceptor(interceptor);
+        @Cleanup ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("queued-payload-failure", config);
+
+        // Let the first add and close complete, then hold creation of the next ledger until both adds are queued.
+        CompletableFuture<Void> creation = bkc.promiseAfter(2);
+        CompletableFuture<Position> failed;
+        CompletableFuture<Position> fenced;
+        try {
+            ledger.addEntry(new byte[3]);
+            failed = asyncAddEntry(ledger, new byte[5]);
+            fenced = asyncAddEntry(ledger, new byte[7]);
+            Awaitility.await().untilAsserted(() -> assertEquals(ledger.getPendingAddEntriesCount(), 2));
+        } finally {
+            creation.complete(null);
+        }
+
+        assertThatThrownBy(() -> failed.get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(ManagedLedgerInterceptException.class).hasRootCause(failure);
+        assertThatThrownBy(() -> fenced.get(5, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(ManagedLedgerInterceptException.class).hasRootCause(failure);
+        assertEquals(ledger.getPendingAddEntriesCount(), 0);
+        assertEquals(ledger.getState(), ManagedLedgerImpl.State.LedgerOpened);
+        assertEquals(ledger.getCurrentLedgerEntries(), 0L);
+        assertEquals(ledger.getCurrentLedgerSize(), 0L);
+
+        ledger.unfenceForInterceptorException();
+        assertEquals(ledger.addEntry(new byte[5]).getEntryId(), 0L);
     }
 
     @Test(timeOut = 20000)
