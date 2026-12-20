@@ -243,7 +243,7 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
                 .attr("rc", rc)
                 .log("write-complete");
 
-        if (rc != BKException.Code.OK || timeoutTriggered.get()) {
+        if (rc != BKException.Code.OK) {
             handleAddFailure(lh, rc);
         } else {
             // Complete on the managed ledger thread. The ledger callbacks are pinned to that thread, so this normally
@@ -255,6 +255,11 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
     // Called in executor hashed on managed ledger name, once the add operation is complete
     @Override
     public void run() {
+        // Check on the same executor as the timeout. A success queued behind it must leave the add
+        // pending for retry, even if the callback arrived before the timeout flag was set.
+        if (timeoutTriggered.get()) {
+            return;
+        }
         if (payloadProcessorHandle != null) {
             payloadProcessorHandle.release();
         }
@@ -267,9 +272,6 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
             firstInQueue.failed(new ManagedLedgerException("Unexpected add entry op when complete the add entry op."));
             return;
         }
-
-        ManagedLedgerImpl.NUMBER_OF_ENTRIES_UPDATER.incrementAndGet(ml);
-        ManagedLedgerImpl.TOTAL_SIZE_UPDATER.addAndGet(ml, dataLength);
 
         // ctx will contain a Position instance only in the case of ShadowManagedLedgerImpl
         long ledgerId = ledger != null ? ledger.getId() : ((Position) ctx).getLedgerId();
@@ -292,7 +294,7 @@ public class OpAddEntry implements AddCallback, CloseCallback, Runnable, Managed
             entry.release();
         }
 
-        ml.updateLastPositionAndCounter(lastEntry);
+        ml.updateLastPositionAndCounter(lastEntry, dataLength);
 
         // A closed managed ledger closes the current ledger itself. Its close waits for this completion, and not for
         // the callback of another close of the ledger

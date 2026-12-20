@@ -79,6 +79,7 @@ import org.apache.bookkeeper.mledger.ManagedLedgerException.ManagedLedgerFencedE
 import org.apache.bookkeeper.mledger.ManagedLedgerException.MetaStoreException;
 import org.apache.bookkeeper.mledger.ManagedLedgerFactory;
 import org.apache.bookkeeper.mledger.Position;
+import org.apache.bookkeeper.mledger.PositionFactory;
 import org.apache.bookkeeper.mledger.impl.MetaStore.MetaStoreCallback;
 import org.apache.bookkeeper.mledger.intercept.ManagedLedgerInterceptor;
 import org.apache.bookkeeper.mledger.proto.ManagedLedgerInfo.LedgerInfo;
@@ -494,6 +495,115 @@ public class ManagedLedgerErrorsTest extends MockedBookKeeperTestCase {
                 instanceOf(ManagedLedgerException.BadVersionException.class));
 
         assertEquals(ManagedLedgerImpl.State.Fenced, ((ManagedLedgerImpl) ledger).getState());
+    }
+
+    @Test(timeOut = 30000)
+    public void testAddTimeoutKeepsBacklogAfterRetryAndTrim() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setAddEntryTimeoutSeconds(3600);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("timeout-backlog", config);
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("c1");
+        LedgerHandle original = ledger.getCurrentLedger();
+        byte[] first = "A".getBytes(UTF_8);
+        byte[] second = "message B".getBytes(UTF_8);
+
+        // BookKeeper stores A, but its response arrives only after the retry on the next ledger.
+        CompletableFuture<Void> response = bkc.addEntryResponseGate();
+        Position retry;
+        try {
+            CompletableFuture<Position> add = asyncAddEntry(ledger, first);
+            Awaitility.await().untilAsserted(() -> assertEquals(original.getLength(), first.length));
+            triggerAddTimeout(ledger);
+            retry = add.get(10, TimeUnit.SECONDS);
+            assertNotEquals(retry.getLedgerId(), original.getId());
+        } finally {
+            response.complete(null);
+        }
+        Position remaining = ledger.addEntry(second);
+        assertEquals(ledger.getNumberOfEntries(), 3L);
+        assertEquals(ledger.getTotalSize(), 2L * first.length + second.length);
+
+        // Acknowledge both physical copies of A, leaving B unread.
+        cursor.markDelete(retry);
+        assertEquals(cursor.getMessagesConsumedCounter(), 2L);
+        assertEquals(cursor.getNumberOfEntriesInBacklog(true), 1L);
+        assertEquals(cursor.getNumberOfEntriesInBacklog(false), 1L);
+        assertTrue(cursor.hasBacklog(false));
+        assertEquals(ledger.getEntriesAddedCounter(), 3L);
+
+        CompletableFuture<Void> trimmed = new CompletableFuture<>();
+        ledger.trimConsumedLedgersInBackground(trimmed);
+        trimmed.get(10, TimeUnit.SECONDS);
+        assertFalse(ledger.getLedgersInfo().containsKey(original.getId()));
+        assertEquals(ledger.getNumberOfEntries(), 2L);
+        assertEquals(ledger.getTotalSize(), first.length + second.length);
+        assertEquals(ledger.getEntriesAddedCounter(), 3L);
+        assertEquals(cursor.getNumberOfEntriesInBacklog(false), 1L);
+        assertTrue(cursor.hasBacklog(false));
+        Entry entry = cursor.readEntries(1).get(0);
+        try {
+            assertEquals(entry.getPosition(), remaining);
+            assertEquals(entry.getData(), second);
+        } finally {
+            entry.release();
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testAddTimeoutCountsOnlyTheConfirmedPartOfPendingWrites() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig()).setAddEntryTimeoutSeconds(3600);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("timeout-pending-writes", config);
+        ManagedCursor cursor = ledger.openCursor("before");
+        Position prefix = ledger.addEntry(new byte[3]);
+
+        // Of three pending writes, two reach BookKeeper. Hold the third write and, after the close,
+        // creation of the next ledger so we can inspect the counters before any retry succeeds.
+        CompletableFuture<Void> firstResponse = bkc.addEntryResponseGate();
+        CompletableFuture<Void> secondResponse = bkc.addEntryResponseGate();
+        CompletableFuture<Void> thirdWrite = bkc.promiseAfter(2);
+        CompletableFuture<Void> creation = bkc.promiseAfter(4);
+        try {
+            CompletableFuture<Position> first = asyncAddEntry(ledger, new byte[5]);
+            CompletableFuture<Position> second = asyncAddEntry(ledger, new byte[7]);
+            CompletableFuture<Position> third = asyncAddEntry(ledger, new byte[11]);
+            Awaitility.await().untilAsserted(() -> {
+                assertEquals(ledger.getCurrentLedgerEntries(), 4L);
+                assertEquals(ledger.getCurrentLedger().getLength(), 15L);
+            });
+            triggerAddTimeout(ledger);
+            Awaitility.await().untilAsserted(() -> assertEquals(ledger.getState(),
+                    ManagedLedgerImpl.State.CreatingLedger));
+
+            ManagedCursor latest = ledger.newNonDurableCursor(PositionFactory.LATEST);
+            assertEquals(latest.getMarkDeletedPosition(), PositionFactory.create(prefix.getLedgerId(), 2));
+            assertEquals(ledger.getCurrentLedgerEntries(), 3L);
+            assertEquals(ledger.getCurrentLedgerSize(), 15L);
+            assertEquals(ledger.getNumberOfEntries(), 3L);
+            assertEquals(ledger.getTotalSize(), 15L);
+            assertEquals(cursor.getNumberOfEntriesInBacklog(false), 3L);
+            assertEquals(cursor.getNumberOfEntriesInBacklog(true), 3L);
+
+            // Deliver the old successes while the original operations are still queued for retry.
+            firstResponse.complete(null);
+            secondResponse.complete(null);
+            creation.complete(null);
+            CompletableFuture.allOf(first, second, third).get(10, TimeUnit.SECONDS);
+            assertEquals(ledger.getNumberOfEntries(), 6L);
+            assertEquals(ledger.getTotalSize(), 38L);
+            assertEquals(cursor.getNumberOfEntriesInBacklog(false), 6L);
+            assertEquals(latest.getNumberOfEntriesInBacklog(false), 3L);
+            assertEquals(latest.getNumberOfEntriesInBacklog(true), 3L);
+        } finally {
+            firstResponse.complete(null);
+            secondResponse.complete(null);
+            thirdWrite.complete(null);
+            creation.complete(null);
+        }
+    }
+
+    private static void triggerAddTimeout(ManagedLedgerImpl ledger) {
+        // Leave the periodic check far in the future and run it deterministically on the ledger executor.
+        ledger.pendingAddEntries.element().lastInitTime = System.nanoTime() - TimeUnit.HOURS.toNanos(2);
+        ledger.scheduleAddTimeoutCheck();
     }
 
     @Test

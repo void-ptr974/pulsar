@@ -608,13 +608,20 @@ public class ManagedLedgerTerminationTest extends MockedBookKeeperTestCase {
         Awaitility.await().untilAsserted(() -> assertEquals(ledger.getPendingAddEntriesCount(), 2));
         assertFalse(add2.isDone());
 
-        // ... and fails once that one succeeded
-        responseGate.complete(null);
+        // The close confirms the stored entry before its add callback runs.
+        try {
+            assertEquals(terminated.get(10, TimeUnit.SECONDS), PositionFactory.create(p0.getLedgerId(), 1));
+            assertEquals(ledger.getEntriesAddedCounter(), 2L);
+        } finally {
+            responseGate.complete(null);
+        }
         Position p1 = add1.get();
         assertEquals(p1, PositionFactory.create(p0.getLedgerId(), 1));
         assertFailedWithTerminated(add2);
         assertEquals(completionOrder, List.of("entry-1", "entry-2"));
-        assertEquals(terminated.get(), p1);
+        assertEquals(ledger.getEntriesAddedCounter(), 2L);
+        assertEquals(ledger.getNumberOfEntries(), 2L);
+        assertEquals(ledger.getTotalSize(), 14L);
         assertTerminatedAt(factory, ledger, p1);
     }
 
