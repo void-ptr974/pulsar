@@ -240,6 +240,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     // ordered by read position (when cacheEvictionByMarkDeletedPosition=false) or by mark delete position
     // (when cacheEvictionByMarkDeletedPosition=true)
     private final ActiveManagedCursorContainer activeCursors;
+    // The two active cursor containers support different position updates and read-count queries.
+    private final boolean cacheEvictionByExpectedReadCount;
 
 
     // Ever-increasing counter of entries added
@@ -485,7 +487,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     public ManagedLedgerImpl(ManagedLedgerFactoryImpl factory, BookKeeper bookKeeper, MetaStore store,
             ManagedLedgerConfig config, OrderedScheduler scheduledExecutor,
             final String name, final Supplier<CompletableFuture<Boolean>> mlOwnershipChecker) {
-        if (config.isCacheEvictionByExpectedReadCount()) {
+        cacheEvictionByExpectedReadCount = config.isCacheEvictionByExpectedReadCount();
+        if (cacheEvictionByExpectedReadCount) {
             activeCursors = new ActiveManagedCursorContainerImpl(
                     config.getContinueCachingAddedEntriesAfterLastActiveCursorLeavesMillis());
         } else {
@@ -630,11 +633,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                     .attr("rc", BKException.getMessage(rc))
                                     .log("Opened ledger");
                             if (rc == BKException.Code.OK) {
-                                boolean retainHandle = State.Terminated.equals(state);
-                                if (retainHandle) {
-                                    currentLedger = lh;
-                                }
-                                ledgers.compute(id, (ledgerId, oldInfo) -> {
+                                LedgerInfo recoveredInfo = ledgers.compute(id, (ledgerId, oldInfo) -> {
                                     LedgerInfo info = new LedgerInfo();
                                     if (oldInfo != null) {
                                         info.copyFrom(oldInfo);
@@ -644,6 +643,15 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                                     return info.setEntries(lh.getLastAddConfirmed() + 1)
                                             .setSize(lh.getLength()).setTimestamp(clock.millis());
                                 });
+                                // If recovery previously dropped an empty terminal ledger, its predecessor
+                                // is a historical ledger and must keep using its own entry count.
+                                boolean retainHandle = state == State.Terminated
+                                        && id == lastConfirmedEntry.getLedgerId();
+                                if (retainHandle) {
+                                    currentLedgerEntries = recoveredInfo.getEntries();
+                                    currentLedgerSize = recoveredInfo.getSize();
+                                    currentLedger = lh;
+                                }
                                 if (managedLedgerInterceptor != null) {
                                     CompletableFuture<Void> interceptorResult = FutureUtil.supplySafely(
                                             () -> managedLedgerInterceptor.onManagedLedgerLastLedgerInitialize(
@@ -1523,6 +1531,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
             @Override
             public void operationFailed(MetaStoreException e) {
                 cursor.getAndSetState(ManagedCursorImpl.State.DeletingFailed);
+                cursor.failPendingMarkDeletesOnDelete("Cursor deletion failed");
                 synchronized (ManagedLedgerImpl.this) {
                     deletingCursors.remove(consumerName, deleteFuture);
                 }
@@ -4277,7 +4286,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
         return () -> {
             // The entries read ahead are expected to be read by the cursors at their position or before it, which
             // includes the cursors between this cursor and them
-            IntSupplier expectedReadCount = config.isCacheEvictionByExpectedReadCount()
+            IntSupplier expectedReadCount = cacheEvictionByExpectedReadCount
                     ? () -> {
                         int numberOfCursors =
                                 activeCursors.getNumberOfCursorsAtPositionOrBefore(cursor, readAheadPosition);
@@ -4552,7 +4561,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     // slowest reader position is earliest mark delete position when cacheEvictionByMarkDeletedPosition=true
     // it is the earliest read position when cacheEvictionByMarkDeletedPosition=false
     private void invalidateEntriesUpToSlowestReaderPosition() {
-        if (entryCache.getSize() <= 0 || config.isCacheEvictionByExpectedReadCount()) {
+        if (entryCache.getSize() <= 0 || cacheEvictionByExpectedReadCount) {
             return;
         }
         Position slowestReaderPosition = activeCursors.getSlowestCursorPosition();
@@ -4637,7 +4646,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     }
 
     private void updateActiveCursorPosition(ManagedCursorImpl cursor, Position newPosition) {
-        if (config.isCacheEvictionByExpectedReadCount()) {
+        if (cacheEvictionByExpectedReadCount) {
             activeCursors.updateCursor(cursor, newPosition);
         } else {
             Pair<Position, Position> slowestPositions = activeCursors.cursorUpdated(cursor, newPosition);
@@ -6407,8 +6416,17 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                     currentEntryId = totalEntriesInCurrentLedger;
                     break;
                 }
-                Long lid = ledgers.ceilingKey(currentLedgerId + 1);
-                currentLedgerId = lid != null ? lid : ledgers.lastKey();
+                Long nextLedgerId = ledgers.higherKey(currentLedgerId);
+                if (nextLedgerId == null) {
+                    // Recovery may leave no current handle. Do not count the last retained ledger twice.
+                    Position last = lastConfirmedEntry;
+                    if (last.getEntryId() >= 0 && ledgerExists(last.getLedgerId())) {
+                        return last;
+                    }
+                    Position previous = getPreviousPosition(PositionFactory.create(last.getLedgerId(), -1));
+                    return previous.getEntryId() >= 0 ? previous : last;
+                }
+                currentLedgerId = nextLedgerId;
                 currentEntryId = 0;
             }
         }
@@ -6833,6 +6851,10 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
     /** Returns the read-completion policy captured when this ledger was opened. */
     boolean isReadEntriesCallbackInline() {
         return readEntriesCallbackInline;
+    }
+
+    boolean isCacheEvictionByExpectedReadCount() {
+        return cacheEvictionByExpectedReadCount;
     }
 
     /**
@@ -7528,8 +7550,8 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
                 && currentLedgerEntries > 0
                 && inactiveLedgerRollOverTimeMs > 0
                 && System.currentTimeMillis() > (lastAddEntryTimeMs + inactiveLedgerRollOverTimeMs)) {
-            log.info().attr("lastAddEntryTimeMs", lastAddEntryTimeMs).log("Closing inactive ledger");
             if (STATE_UPDATER.compareAndSet(this, State.LedgerOpened, State.ClosingLedger)) {
+                log.info().attr("lastAddEntryTimeMs", lastAddEntryTimeMs).log("Closing inactive ledger");
                 LedgerHandle currentLedger = this.currentLedger;
                 currentLedger.asyncClose((rc, lh, o) -> {
                     checkArgument(currentLedger.getId() == lh.getId(), "ledgerId %s doesn't match with "
@@ -7555,7 +7577,7 @@ public class ManagedLedgerImpl implements ManagedLedger, CreateCallback {
 
 
     public void checkCursorsToCacheEntries() {
-        if (minBacklogCursorsForCaching < 1 || config.isCacheEvictionByExpectedReadCount()) {
+        if (minBacklogCursorsForCaching < 1 || cacheEvictionByExpectedReadCount) {
             return;
         }
         Iterator<ManagedCursor> it = cursors.iterator();
