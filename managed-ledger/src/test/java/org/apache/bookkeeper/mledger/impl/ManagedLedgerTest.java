@@ -42,6 +42,7 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
@@ -182,6 +183,7 @@ import org.apache.pulsar.metadata.api.extended.SessionEvent;
 import org.apache.pulsar.metadata.impl.FaultInjectionMetadataStore;
 import org.awaitility.Awaitility;
 import org.awaitility.reflect.WhiteboxImpl;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.mockito.stubbing.Answer;
 import org.testng.Assert;
@@ -966,6 +968,53 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         cursor.readEntries(0);
 
         fail("Should have thrown an exception in the above line");
+    }
+
+    @Test(timeOut = 30000)
+    public void testReadWaitsForManagedLedgerConfirmationAfterRollover() throws Exception {
+        @Cleanup
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("read-confirmation-after-rollover",
+                initManagedLedgerConfig(defaultConfig()).setMaxEntriesPerLedger(2));
+        ManagedCursor cursor = ledger.openCursor("cursor");
+        ledger.addEntry(new byte[] {0});
+        Position previousTail = ledger.addEntry(new byte[] {1});
+        Awaitility.await().until(() -> ledger.getCurrentLedger().getId() > previousTail.getLedgerId());
+        cursor.markDelete(previousTail);
+        cursor.rewind();
+        Position first = PositionFactory.create(ledger.getCurrentLedger().getId(), 0);
+        assertThat(cursor.getReadPosition()).isEqualTo(first);
+
+        // Hold the add response after BookKeeper stores the entry, before it reaches the cache.
+        CompletableFuture<Void> responseGate = bkc.addEntryResponseGate();
+        CompletableFuture<List<Entry>> waitingRead;
+        var add = cachedExecutor.submit(() -> ledger.addEntry(new byte[] {2}));
+        try {
+            Awaitility.await().until(() -> responseGate.getNumberOfDependents() > 0);
+            assertThat(ledger.getCurrentLedger().getLastAddConfirmed()).isZero();
+            assertThat(ledger.getLastConfirmedEntry()).isEqualTo(previousTail);
+            List<Entry> entries = cursor.readEntries(1);
+            try {
+                assertThat(entries).extracting(Entry::getPosition).isEmpty();
+            } finally {
+                entries.forEach(Entry::release);
+            }
+            assertThat(cursor.getReadPosition()).isEqualTo(first);
+            waitingRead = ManagedLedgerUtils.readEntriesWithSkipOrWait(
+                    cursor, 1, NO_MAX_SIZE_LIMIT, PositionFactory.LATEST, null);
+            assertThat(waitingRead).isNotDone();
+        } finally {
+            responseGate.complete(null);
+        }
+
+        List<Entry> entries = waitingRead.get(5, TimeUnit.SECONDS);
+        try {
+            assertThat(add.get(5, TimeUnit.SECONDS)).isEqualTo(first);
+            assertThat(entries).extracting(Entry::getPosition).containsExactly(first);
+        } finally {
+            entries.forEach(Entry::release);
+        }
+        cursor.delete(first);
+        assertThat(cursor.getPersistentMarkDeletedPosition()).isEqualTo(first);
     }
 
     @Test(timeOut = 30000)
@@ -5392,6 +5441,38 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         assertThat(ledger.currentLedger).isSameAs(spyLedger);
     }
 
+    /**
+     * An add that waits for a new ledger has not been sent to BookKeeper yet, so the add timeout check must skip it.
+     */
+    @Test(timeOut = 30000)
+    public void testAddTimeoutCheckSkipsAddWaitingForLedger() throws Exception {
+        ManagedLedgerConfig config = initManagedLedgerConfig(defaultConfig())
+                .setMaxEntriesPerLedger(1)
+                .setAddEntryTimeoutSeconds(30);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open("add_timeout_check_waiting_add", config);
+        CollectCtxAddEntryCallback callback = new CollectCtxAddEntryCallback();
+
+        // The first add fills the ledger. Hold the close of that ledger, so that the second add has to wait.
+        CompletableFuture<Void> ledgerClose = bkc.promiseAfter(1);
+        ledger.asyncAddEntry("entry-1".getBytes(UTF_8), callback, 1);
+        Awaitility.await().untilAsserted(() -> {
+            assertThat(ledger.getState()).isEqualTo(ManagedLedgerImpl.State.ClosingLedger);
+            assertThat(ledger.pendingAddEntries).isEmpty();
+        });
+        // Create the second add on this thread. On the managed ledger executor it could reuse the first one.
+        OpAddEntry waitingAdd = OpAddEntry.createNoRetainBuffer(ledger,
+                Unpooled.wrappedBuffer("entry-2".getBytes(UTF_8)), callback, 2, ledger.currentLedgerTimeoutTriggered);
+        ledger.internalAsyncAddEntry(waitingAdd);
+        assertThat(ledger.pendingAddEntries).containsExactly(waitingAdd);
+
+        ledger.scheduleAddTimeoutCheck();
+        CompletableFuture.runAsync(() -> { }, ledger.getExecutor()).get(10, TimeUnit.SECONDS);
+        assertThat(ledger.currentLedgerTimeoutTriggered).as("timeout of an add that waits for a ledger").isFalse();
+
+        ledgerClose.complete(null);
+        Awaitility.await().untilAsserted(() -> assertThat(callback.addCompleteCtxList).containsExactly(1, 2));
+    }
+
     private static class CollectCtxAddEntryCallback implements AddEntryCallback {
 
         public List<Object> addCompleteCtxList = new CopyOnWriteArrayList<>();
@@ -7185,15 +7266,151 @@ public class ManagedLedgerTest extends MockedBookKeeperTestCase {
         assertNull(ml.getCursors().get(cursorName));
     }
 
+    @DataProvider
+    public Object[][] cursorRemovalOutcomes() {
+        return new Object[][] {{true, false}, {false, false}, {true, true}, {false, true}};
+    }
+
+    @Test(dataProvider = "cursorRemovalOutcomes", timeOut = 30000)
+    public void testConcurrentDeleteCursorWhenFirstCallbackThrows(boolean success, boolean throwError)
+            throws Exception {
+        String mlName = "delete-callback-throws-" + success;
+        String cursorName = "cursor";
+        CompletableFuture<Void> gate = new CompletableFuture<>();
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(
+                gateCursorRemoval(mlName, cursorName, gate), bkc);
+        ManagedLedger ledger = factory.open(mlName, initManagedLedgerConfig(defaultConfig()));
+        ledger.openCursor(cursorName);
+
+        DeleteCursorCallback first = mock(DeleteCursorCallback.class);
+        DeleteCursorCallback second = mock(DeleteCursorCallback.class);
+        Throwable thrown = throwError ? new AssertionError("first callback") : new IllegalStateException("callback");
+        doThrow(thrown).when(first).deleteCursorComplete(1);
+        doThrow(thrown).when(first).deleteCursorFailed(any(), eq(1));
+        ledger.asyncDeleteCursor(cursorName, first, 1);
+        ledger.asyncDeleteCursor(cursorName, second, 2);
+        verifyNoInteractions(first, second);
+
+        if (success) {
+            gate.complete(null);
+            verify(first, timeout(5000)).deleteCursorComplete(1);
+            verify(second, timeout(5000)).deleteCursorComplete(2);
+        } else {
+            gate.completeExceptionally(new MetadataStoreException("failed"));
+            ArgumentCaptor<MetaStoreException> failure = ArgumentCaptor.forClass(MetaStoreException.class);
+            verify(first, timeout(5000)).deleteCursorFailed(failure.capture(), eq(1));
+            verify(second, timeout(5000)).deleteCursorFailed(failure.getValue(), 2);
+        }
+        verifyNoMoreInteractions(first, second);
+    }
+
+    @Test(timeOut = 30000)
+    public void testConcurrentDeleteCursorWhenLedgerDeleteRetryRejected() throws Exception {
+        String name = "delete-ledger-retry-rejected";
+        String cursorName = "cursor";
+        CompletableFuture<Void> response = new CompletableFuture<>();
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        doReturn(response).when(store).delete(eq("/managed-ledgers/" + name + "/" + cursorName), any());
+        BookKeeper client = spy(bkc);
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(store, client);
+        factory.setShutdownLedgerCloseTimeoutMillis(100);
+        try {
+            ManagedLedgerImpl ledger = (ManagedLedgerImpl) factory.open(name, defaultConfig());
+            ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+            cursor.markDelete(ledger.addEntry(new byte[] {1}));
+            long ledgerId = cursor.cursorLedger.getId();
+            CompletableFuture<Void> first = deleteCursor(ledger, cursorName);
+            CompletableFuture<Void> second = deleteCursor(ledger, cursorName);
+            factory.shutdown();
+
+            // A closed BookKeeper client fails the ledger delete inline. The retry scheduler has stopped.
+            doAnswer(inv -> {
+                AsyncCallback.DeleteCallback callback = inv.getArgument(1);
+                callback.deleteComplete(BKException.Code.ClientClosedException, inv.getArgument(2));
+                return null;
+            }).when(client).asyncDeleteLedger(eq(ledgerId), any(), any());
+            response.complete(null);
+            CompletableFuture.allOf(first, second).get(5, TimeUnit.SECONDS);
+            verify(client).asyncDeleteLedger(eq(ledgerId), any(), any());
+            assertThat(ledger.getCursors().get(cursorName)).isNull();
+        } finally {
+            response.complete(null);
+            if (!factory.getScheduledExecutor().isShutdown()) {
+                factory.shutdown();
+            }
+        }
+    }
+
+    @Test(timeOut = 30000)
+    public void testConcurrentDeleteCursorWhenTrimRejected() throws Exception {
+        String mlName = "delete-trim-rejected";
+        String cursorName = "cursor";
+        CompletableFuture<Void> gate = new CompletableFuture<>();
+        @Cleanup("shutdownNow")
+        OrderedExecutor worker = OrderedExecutor.newBuilder().numThreads(1).name("rejecting-bk").build();
+        BookKeeper bookKeeper = spy(bkc);
+        doReturn(worker).when(bookKeeper).getMainWorkerPool();
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(
+                gateCursorRemoval(mlName, cursorName, gate), bookKeeper);
+        factory.setShutdownLedgerCloseTimeoutMillis(100);
+        ManagedLedger ledger = factory.open(mlName, initManagedLedgerConfig(defaultConfig()));
+        ledger.openCursor(cursorName);
+
+        DeleteCursorCallback first = mock(DeleteCursorCallback.class);
+        DeleteCursorCallback second = mock(DeleteCursorCallback.class);
+        ledger.asyncDeleteCursor(cursorName, first, 1);
+        ledger.asyncDeleteCursor(cursorName, second, 2);
+        // Deliver the successful delete response after the BookKeeper worker stops accepting trim tasks.
+        worker.shutdown();
+        gate.complete(null);
+        verify(first, timeout(5000)).deleteCursorComplete(1);
+        verify(second, timeout(5000)).deleteCursorComplete(2);
+        verifyNoMoreInteractions(first, second);
+    }
+
+    @Test(timeOut = 30000)
+    public void testConcurrentDeleteCursorDoesNotRemoveReopenedCursor() throws Exception {
+        String name = "overlapping-delete-recreate";
+        String cursorName = "cursor";
+        String path = "/managed-ledgers/" + name + "/" + cursorName;
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        CompletableFuture<Void> lateResponse = new CompletableFuture<>();
+        Mockito.doCallRealMethod().doReturn(lateResponse).when(store).delete(eq(path), any());
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl factory = new ManagedLedgerFactoryImpl(store, bkc);
+        ManagedLedgerImpl ledger = spy((ManagedLedgerImpl) factory.open(name, defaultConfig()));
+        doAnswer(inv -> spy((ManagedCursorImpl) inv.callRealMethod())).when(ledger).createCursor(any(), eq(cursorName));
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor(cursorName);
+        assertThat(cursor.cursorLedger).isNull();
+
+        DeleteCursorCallback second = mock(DeleteCursorCallback.class);
+        doAnswer(inv -> {
+            Object result = inv.callRealMethod();
+            // With no cursor ledger to delete, cleanup has already set DeletingFailed while the cursor is listed.
+            ledger.asyncDeleteCursor(cursorName, second, null);
+            return result;
+        }).doCallRealMethod().when(cursor).asyncDeleteCursorLedger();
+        deleteCursor(ledger, cursorName).get(5, TimeUnit.SECONDS);
+        ManagedCursor reopened = ledger.openCursor(cursorName);
+        assertThat(reopened).isNotSameAs(cursor);
+
+        // A duplicate removal would see the missing node and return after the new cursor was registered.
+        lateResponse.completeExceptionally(new MetadataStoreException.NotFoundException());
+        verify(second, timeout(5000)).deleteCursorComplete(null);
+        verifyNoMoreInteractions(second);
+        assertThat(ledger.getCursors().get(cursorName)).isSameAs(reopened);
+        verify(store).delete(eq(path), any());
+    }
+
     // A metadata store whose first removal of the cursor completes once the gate does
     private FaultInjectionMetadataStore gateCursorRemoval(String mlName, String cursorName,
                                                           CompletableFuture<Void> gate) {
         FaultInjectionMetadataStore spyStore = spy(metadataStore);
-        doAnswer(inv -> {
-            @SuppressWarnings("unchecked")
-            CompletableFuture<Void> removal = (CompletableFuture<Void>) inv.callRealMethod();
-            return removal.thenCompose(__ -> gate);
-        }).doCallRealMethod().when(spyStore).delete(eq("/managed-ledgers/" + mlName + "/" + cursorName), any());
+        // The cursor is only removed once the gate opens: if the gate fails, the cursor still exists
+        doAnswer(inv -> gate.thenCompose(__ -> metadataStore.delete(inv.getArgument(0), inv.getArgument(1))))
+                .doCallRealMethod().when(spyStore).delete(eq("/managed-ledgers/" + mlName + "/" + cursorName), any());
         return spyStore;
     }
 
