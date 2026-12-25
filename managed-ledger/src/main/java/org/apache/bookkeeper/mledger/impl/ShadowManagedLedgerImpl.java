@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.mledger.impl;
 
 import static org.apache.bookkeeper.mledger.util.Errors.isNoSuchLedgerExistsException;
+import com.google.common.annotations.VisibleForTesting;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -50,6 +51,9 @@ import org.apache.pulsar.metadata.api.Stat;
 public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     private final String sourceMLName;
     private volatile Stat sourceLedgersStat;
+    // The newest update of the source that arrived before its ledgers were loaded from the first read
+    private ManagedLedgerInfo pendingSourceInfo;
+    private Stat pendingSourceStat;
     // Kept so that closing this instance unwatches the source only if no other instance has started watching it
     private final MetaStore.UpdateCallback<ManagedLedgerInfo> sourceManagedLedgerInfoCallback =
             (managedLedgerInfo, stat) ->
@@ -63,6 +67,11 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         this.sourceMLName = config.getShadowSourceName();
         // ShadowManagedLedgerImpl does not implement add entry timeout yet, so this variable will always be false.
         this.currentLedgerTimeoutTriggered = new AtomicBoolean(false);
+    }
+
+    @VisibleForTesting
+    MetaStore.UpdateCallback<ManagedLedgerInfo> getSourceManagedLedgerInfoCallback() {
+        return sourceManagedLedgerInfoCallback;
     }
 
     /**
@@ -86,24 +95,18 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
         store.watchManagedLedgerInfo(sourceMLName, sourceManagedLedgerInfoCallback);
         store.getManagedLedgerInfo(sourceMLName, false, null, new MetaStore.MetaStoreCallback<>() {
             @Override
-            public void operationComplete(ManagedLedgerInfo mlInfo, Stat stat) {
+            public void operationComplete(ManagedLedgerInfo readInfo, Stat readStat) {
                 log.debug().attr("name", name)
                         .attr("source", sourceMLName)
-                        .attr("mlInfo", mlInfo)
+                        .attr("mlInfo", readInfo)
                         .log("Source ML info");
-                if (sourceLedgersStat != null && sourceLedgersStat.getVersion() >= stat.getVersion()) {
-                    log.warn().attr("previousStat", sourceLedgersStat)
-                            .attr("currentStat", stat)
-                            .log("Newer version of mlInfo is already processed");
-                    return;
-                }
-                sourceLedgersStat = stat;
+                ManagedLedgerInfo mlInfo = loadSourceLedgers(readInfo, readStat);
                 if (mlInfo.getLedgerInfosCount() == 0) {
                     // Small chance here, since shadow topic is created after source topic exists.
                     log.warn().attr("name", name)
                             .attr("source", sourceMLName)
                             .attr("mlInfo", mlInfo)
-                            .attr("stat", stat)
+                            .attr("stat", sourceLedgersStat)
                             .log("Source topic ledger list is empty");
                     ShadowManagedLedgerImpl.super.initialize(callback, ctx);
                     return;
@@ -117,11 +120,6 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                             .attr("source", sourceMLName)
                             .attr("lastConfirmedEntry", lastConfirmedEntry)
                             .log("Recovering managed ledger terminated");
-                }
-
-                for (int i = 0; i < mlInfo.getLedgerInfosCount(); i++) {
-                    LedgerInfo ls = mlInfo.getLedgerInfoAt(i);
-                    ledgers.put(ls.getLedgerId(), ls);
                 }
 
                 final long lastLedgerId = ledgers.lastKey();
@@ -188,6 +186,25 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 }
             }
         });
+    }
+
+    /**
+     * Loads the ledgers of the source from the first read of its ledger list, or from an update that arrived while that
+     * read was in progress if the update is newer. Later updates are applied to the loaded ledgers.
+     *
+     * @return the ledger list that was loaded
+     */
+    private synchronized ManagedLedgerInfo loadSourceLedgers(ManagedLedgerInfo readInfo, Stat readStat) {
+        boolean updateIsNewer = pendingSourceStat != null && pendingSourceStat.getVersion() > readStat.getVersion();
+        ManagedLedgerInfo mlInfo = updateIsNewer ? pendingSourceInfo : readInfo;
+        sourceLedgersStat = updateIsNewer ? pendingSourceStat : readStat;
+        pendingSourceInfo = null;
+        pendingSourceStat = null;
+        for (int i = 0; i < mlInfo.getLedgerInfosCount(); i++) {
+            LedgerInfo ls = mlInfo.getLedgerInfoAt(i);
+            ledgers.put(ls.getLedgerId(), ls);
+        }
+        return mlInfo;
     }
 
     @Override
@@ -308,23 +325,22 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 .attr("previousStat", sourceLedgersStat)
                 .attr("stat", stat)
                 .log("New SourceManagedLedgerInfo");
-        if (sourceLedgersStat != null && sourceLedgersStat.getVersion() >= stat.getVersion()) {
+        if (sourceLedgersStat == null) {
+            // The ledgers of the source are not loaded yet. Leave the newest update to the initialization, which is
+            // still waiting for its first read of the source.
+            if (pendingSourceStat == null || pendingSourceStat.getVersion() < stat.getVersion()) {
+                pendingSourceInfo = mlInfo;
+                pendingSourceStat = stat;
+            }
+            return;
+        }
+        if (sourceLedgersStat.getVersion() >= stat.getVersion()) {
             log.warn().attr("previousStat", sourceLedgersStat)
                     .attr("currentStat", stat)
                     .log("Newer version of mlInfo is already processed");
             return;
         }
         sourceLedgersStat = stat;
-
-        if (mlInfo.hasTerminatedPosition()) {
-            NestedPositionInfo terminatedPosition = mlInfo.getTerminatedPosition();
-            lastConfirmedEntry =
-                    PositionFactory.create(terminatedPosition.getLedgerId(), terminatedPosition.getEntryId());
-            log.info().attr("name", name)
-                    .attr("source", sourceMLName)
-                    .attr("lastConfirmedEntry", lastConfirmedEntry)
-                    .log("Process managed ledger terminated");
-        }
 
         TreeMap<Long, LedgerInfo> newLedgerInfos = new TreeMap<>();
         for (int i = 0; i < mlInfo.getLedgerInfosCount(); i++) {
@@ -359,6 +375,18 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
                 }
             }
         }
+        // One notification can cover both rollover and termination. Publish the closed ledger counts
+        // before the terminal LAC so readers cannot mistake a newly closed ledger for an empty one.
+        if (mlInfo.hasTerminatedPosition()) {
+            NestedPositionInfo terminatedPosition = mlInfo.getTerminatedPosition();
+            lastConfirmedEntry =
+                    PositionFactory.create(terminatedPosition.getLedgerId(), terminatedPosition.getEntryId());
+            log.info().attr("name", name)
+                    .attr("source", sourceMLName)
+                    .attr("lastConfirmedEntry", lastConfirmedEntry)
+                    .log("Process managed ledger terminated");
+        }
+
         Long lastLedgerId = newLedgerInfos.lastKey();
         // open the last ledger.
         if (lastLedgerId != null && !(currentLedger != null && currentLedger.getId() == lastLedgerId)) {
@@ -456,6 +484,15 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     }
 
     /**
+     * The current ledger of a shadow managed ledger belongs to the source managed ledger, and only the source rolls it
+     * over. The shadow switches to the new ledger when the source lists it.
+     */
+    @Override
+    public boolean checkInactiveLedgerAndRollOver() {
+        return false;
+    }
+
+    /**
      * The ledgers listed by a shadow managed ledger belong to the source managed ledger. Trimming or deleting the
      * shadow managed ledger must only update its own metadata and leave the source ledgers untouched.
      */
@@ -467,5 +504,14 @@ public class ShadowManagedLedgerImpl extends ManagedLedgerImpl {
     @Override
     boolean shouldCacheAddedEntry() {
         return false;
+    }
+
+    /**
+     * A shadow managed ledger doesn't write its adds to BookKeeper, so they can't time out. Handling an add as timed
+     * out would close the handle of the source's ledger and create a ledger that the source doesn't have.
+     */
+    @Override
+    void scheduleAddTimeoutCheck() {
+        // No check is needed
     }
 }
