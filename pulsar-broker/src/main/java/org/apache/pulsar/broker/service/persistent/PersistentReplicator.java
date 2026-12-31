@@ -20,6 +20,7 @@ package org.apache.pulsar.broker.service.persistent;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.pulsar.broker.service.AbstractReplicator.State.Disconnected;
+import static org.apache.pulsar.broker.service.AbstractReplicator.State.Disconnecting;
 import static org.apache.pulsar.broker.service.AbstractReplicator.State.Started;
 import static org.apache.pulsar.broker.service.AbstractReplicator.State.Starting;
 import static org.apache.pulsar.broker.service.AbstractReplicator.State.Terminated;
@@ -168,7 +169,8 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 brokerService.pulsar().getConfiguration().getReplicationMaxReadProcessingStepsPerTurn();
         checkArgument(maxReadProcessingStepsPerTurn > 0,
                 "replicationMaxReadProcessingStepsPerTurn must be at least 1");
-        producerQueueThreshold = (int) (producerQueueSize * 0.9);
+        // The send callback resumes reads strictly below this threshold, even for a one-entry queue.
+        producerQueueThreshold = Math.max(1, (int) (producerQueueSize * 0.9));
 
         this.initializeDispatchRateLimiterIfNeeded();
 
@@ -813,12 +815,17 @@ public abstract class PersistentReplicator extends AbstractReplicator
                 rewindRequested = true;
             }
         }
-        if (state != Started) {
-            return;
-        }
         if (exception instanceof CursorAlreadyClosedException) {
             log.warn().exception(exception).log("Cursor closed while reading replication entries");
             terminate();
+            return;
+        }
+        if (state != Started) {
+            if (state == Disconnected || state == Disconnecting) {
+                // The waiting read failed after the producer was disconnected due to inactivity.
+                // Restarting the producer triggers the next read when it connects, and retries startup on failure.
+                startProducer();
+            }
             return;
         }
         readBatchSize = brokerService.pulsar().getConfiguration().getDispatcherMinReadBatchSize();
