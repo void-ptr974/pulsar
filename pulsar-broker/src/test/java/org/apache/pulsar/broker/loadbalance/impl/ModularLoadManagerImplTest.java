@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.loadbalance.impl;
 import static java.lang.Thread.sleep;
 import static org.apache.pulsar.broker.resources.LoadBalanceResources.BROKER_TIME_AVERAGE_BASE_PATH;
 import static org.apache.pulsar.broker.resources.LoadBalanceResources.BUNDLE_DATA_BASE_PATH;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
@@ -168,6 +169,7 @@ public class ModularLoadManagerImplTest {
             "testBrokerNotificationRefreshWaitsForReady",
             "testBundleDataAggregationDoesNotDeleteAfterLeadershipLoss",
             "testBundleDataDefaultValue",
+            "testBundleDataSamplesEachBrokerReportOnce",
             "testBundleDataWriteStopsWhenLeadershipChangesBeforeMetadataWrite",
             "testFirstAssignmentBeforeRegistrationNotification",
             "testLoadSheddingPassesBundleNameAndCompletesAttempt",
@@ -1227,6 +1229,60 @@ public class ModularLoadManagerImplTest {
         public void handleDataNotification(Notification notification) {
             // Exercise startup before the registration notification refreshes the load data.
         }
+    }
+
+    @Test
+    public void testBundleDataSamplesEachBrokerReportOnce() throws Exception {
+        @Cleanup("stop")
+        var manager = new LoadManagerWithoutNotifications();
+        manager.initialize(pulsar1);
+        String broker = "sampling:8080";
+        String bundle = mockBundleName(1);
+        var stats = new NamespaceBundleStats();
+        var report = new LocalBrokerData();
+        report.update(new SystemResourceUsage(), Map.of(bundle, stats));
+        var locks = pulsar1.getCoordinationService().getLockManager(LocalBrokerData.class);
+        var lock = locks.acquireLock(LoadManager.LOADBALANCE_BROKERS_ROOT + "/" + broker, report)
+                .get(10, TimeUnit.SECONDS);
+        try {
+            var bundles = manager.getLoadData().getBundleData();
+            Awaitility.await().until(() -> manager.getAvailableBrokers().contains(broker));
+            manager.updateAll();
+            assertThat(bundles.get(bundle).getLongTermData().getNumSamples()).isOne();
+
+            // A forced write can change the stats within the same millisecond.
+            stats.msgRateIn = 100;
+            report.update(new SystemResourceUsage(), Map.of(bundle, stats));
+            lock.updateValue(report).get(10, TimeUnit.SECONDS);
+            Awaitility.await().until(() -> manager.getBrokerLocalData(broker).getMsgRateIn() == 100);
+            manager.updateAll();
+
+            // Another broker's report and a periodic write both aggregate the same two samples.
+            primaryLoadManager.writeBrokerDataOnZooKeeper(true);
+            manager.updateAll();
+            assertThat(bundles.get(bundle).getLongTermData().getNumSamples()).isEqualTo(2);
+            Awaitility.await().until(manager::isLeader);
+            manager.writeBundleDataOnZooKeeperAsync().get(10, TimeUnit.SECONDS);
+            var data = pulsar1.getPulsarResources().getLoadBalanceResources().getBundleDataResources()
+                    .getBundleData(bundle).get(10, TimeUnit.SECONDS).orElseThrow();
+            for (var average : List.of(data.getShortTermData(), data.getLongTermData())) {
+                assertThat(average.getNumSamples()).isEqualTo(2);
+                assertThat(average.totalMsgRate()).isEqualTo(50);
+            }
+
+            // The rate can stay unchanged across two distinct reports.
+            report.setLastUpdate(report.getLastUpdate() + 1);
+            lock.updateValue(report).get(10, TimeUnit.SECONDS);
+            Awaitility.await().until(() ->
+                    manager.getBrokerLocalData(broker).getLastUpdate() == report.getLastUpdate());
+            manager.updateAll();
+            assertThat(bundles.get(bundle).getLongTermData().getNumSamples()).isEqualTo(3);
+        } finally {
+            lock.release().get(10, TimeUnit.SECONDS);
+        }
+        Awaitility.await().until(() -> !manager.getAvailableBrokers().contains(broker));
+        manager.updateAll();
+        assertThat(manager.getLoadData().getBundleData()).doesNotContainKey(bundle);
     }
 
     @Test

@@ -189,6 +189,8 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
     private final Lock lock = new ReentrantLock();
     // Order aggregation and removal against batch selection and submission.
     private final Object bundleDataLock = new Object();
+    // Guarded by bundleDataLock. Both broker notifications and periodic writes aggregate all reports.
+    private final Map<String, SampledReport> sampledReports = new HashMap<>();
     private LoadDataWriter loadDataWriter;
     private final Set<String> knownBrokers = new HashSet<>();
     private Map<String, String> bundleBrokerAffinityMap;
@@ -660,33 +662,46 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
         return data != null && data.getLocalData() != null;
     }
 
-    // As the leader broker, use the local broker data saved on metadata store to update the bundle stats so that better
-    // load management decisions may be made.
+    private record SampledReport(long startTimestamp, long lastUpdate, Map<String, NamespaceBundleStats> stats) {
+        boolean matches(LocalBrokerData report) {
+            // A cache refresh can deserialize the same report again, and forced reports can share a millisecond.
+            return lastUpdate == report.getLastUpdate() && startTimestamp == report.getStartTimestamp()
+                    && stats.equals(report.getLastStats());
+        }
+    }
+
     private void updateBundleData() {
         final Map<String, BundleData> bundleData = loadData.getBundleData();
         final Set<String> activeBundles = new HashSet<>();
-        // Iterate over the broker data.
+        sampledReports.keySet().retainAll(loadData.getBrokerData().keySet());
         for (Map.Entry<String, BrokerData> brokerEntry : loadData.getBrokerData().entrySet()) {
             final String broker = brokerEntry.getKey();
             final BrokerData brokerData = brokerEntry.getValue();
-            final Map<String, NamespaceBundleStats> statsMap = brokerData.getLocalData().getLastStats();
-
-            // Iterate over the last bundle stats available to the current
-            // broker to update the bundle data.
-            for (Map.Entry<String, NamespaceBundleStats> entry : statsMap.entrySet()) {
-                final String bundle = entry.getKey();
-                final NamespaceBundleStats stats = entry.getValue();
-                activeBundles.add(bundle);
-                if (bundleData.containsKey(bundle)) {
-                    // If we recognize the bundle, add these stats as a new sample.
-                    bundleData.get(bundle).update(stats);
-                } else {
-                    // Otherwise, attempt to find the bundle data on metadata store.
-                    // If it cannot be found, use the latest stats as the first sample.
-                    BundleData currentBundleData = getBundleDataOrDefaultAsync(bundle).join();
-                    currentBundleData.update(stats);
-                    bundleData.put(bundle, currentBundleData);
+            final LocalBrokerData report = brokerData.getLocalData();
+            final Map<String, NamespaceBundleStats> statsMap = report.getLastStats();
+            final SampledReport previous = sampledReports.get(broker);
+            final boolean newReport = previous == null || !previous.matches(report);
+            if (!newReport) {
+                // Unchanged reports still establish which bundles are active.
+                activeBundles.addAll(statsMap.keySet());
+            } else {
+                for (Map.Entry<String, NamespaceBundleStats> entry : statsMap.entrySet()) {
+                    final String bundle = entry.getKey();
+                    activeBundles.add(bundle);
+                    BundleData data = bundleData.get(bundle);
+                    if (data == null) {
+                        data = getBundleDataOrDefaultAsync(bundle).join();
+                        data.update(entry.getValue());
+                        bundleData.put(bundle, data);
+                    } else {
+                        data.update(entry.getValue());
+                    }
                 }
+            }
+            // Keep the current cache reference so an identical reload only needs one map comparison.
+            if (newReport || previous.stats() != statsMap) {
+                sampledReports.put(broker,
+                        new SampledReport(report.getStartTimestamp(), report.getLastUpdate(), statsMap));
             }
             // Remove all loaded bundles from the preallocated maps.
             final Map<String, BundleData> preallocatedBundleData = brokerData.getPreallocatedBundleData();
@@ -699,7 +714,7 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
                 while (preallocatedIterator.hasNext()) {
                     final String bundle = preallocatedIterator.next().getKey();
                     if (!ownedNsBundles.contains(bundle)
-                            || (brokerData.getLocalData().getBundles().contains(bundle)
+                            || (report.getBundles().contains(bundle)
                             && bundleData.containsKey(bundle))) {
                         preallocatedIterator.remove();
                     }
