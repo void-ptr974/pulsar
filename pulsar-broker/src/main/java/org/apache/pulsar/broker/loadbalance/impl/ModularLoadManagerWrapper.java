@@ -90,7 +90,9 @@ public class ModularLoadManagerWrapper implements LoadManager {
 
     @Override
     public void setLoadReportForceUpdateFlag() {
-
+        if (loadManager instanceof ModularLoadManagerImpl modularLoadManager) {
+            modularLoadManager.requestReportAfterNextStatsUpdate();
+        }
     }
 
     @Override

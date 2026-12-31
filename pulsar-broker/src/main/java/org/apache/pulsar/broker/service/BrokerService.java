@@ -385,6 +385,7 @@ public class BrokerService implements Closeable {
 
     private final int keepAliveIntervalSeconds;
     private final PulsarStats pulsarStats;
+    private volatile long statsUpdateSequence;
     private final AuthenticationService authenticationService;
     private final Clock clock;
 
@@ -3266,9 +3267,9 @@ public class BrokerService implements Closeable {
         });
     }
 
-    private void addTopicToStatsMaps(TopicName topicName, Topic topic) {
+    private CompletableFuture<Void> addTopicToStatsMaps(TopicName topicName, Topic topic) {
         long refreshVersion = topicStatsMapsRefreshVersion.get();
-        pulsar.getNamespaceService().getBundleAsync(topicName)
+        return pulsar.getNamespaceService().getBundleAsync(topicName)
                 .thenCompose(namespaceBundle -> addTopicToStatsMaps(topicName, topic, namespaceBundle, refreshVersion))
                 .exceptionally(ex -> {
                     log.warn()
@@ -3328,7 +3329,11 @@ public class BrokerService implements Closeable {
     }
 
     public void refreshTopicToStatsMaps(NamespaceBundle oldBundle) {
-        requireNonNull(oldBundle);
+        refreshTopicToStatsMapsAsync(requireNonNull(oldBundle));
+    }
+
+    /** Completes when the former bundle's topics have finished resolving their new bundles. */
+    public CompletableFuture<Void> refreshTopicToStatsMapsAsync(NamespaceBundle oldBundle) {
         try {
             List<Topic> topics;
             synchronized (multiLayerTopicsMap) {
@@ -3345,11 +3350,13 @@ public class BrokerService implements Closeable {
             }
             if (!isEmpty(topics)) {
                 // add topic under new split bundles which already updated into NamespaceBundleFactory.bundleCache
-                topics.forEach(t -> addTopicToStatsMaps(TopicName.get(t.getName()), t));
+                return FutureUtil.waitForAll(topics.stream()
+                        .map(t -> addTopicToStatsMaps(TopicName.get(t.getName()), t)).toList());
             }
         } catch (Exception e) {
             log.warn().exception(e).log("Got exception while refreshing topicStats map");
         }
+        return CompletableFuture.completedFuture(null);
     }
 
     public PersistentOfflineTopicStats getOfflineTopicStat(TopicName topicName) {
@@ -3473,6 +3480,8 @@ public class BrokerService implements Closeable {
             }
         }
         synchronized (pulsarStats) {
+            // A split during collection needs the next sample, even if this one finishes after the split.
+            statsUpdateSequence++;
             pulsarStats.updateStats(multiLayerTopicsMap);
 
             Summary.rotateLatencyCollection();
