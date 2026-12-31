@@ -1170,9 +1170,9 @@ public class NamespaceService implements AutoCloseable {
                 // disable old bundle in memory
                 getOwnershipCache().updateBundleState(bundle, false)
                         .thenCompose(__ -> {
-                            // update bundled_topic cache for load-report-generation
-                            pulsar.getBrokerService().refreshTopicToStatsMaps(bundle);
-                            loadManager.get().setLoadReportForceUpdateFlag();
+                            // Request a fresh sample once the child mappings are ready, without delaying release.
+                            pulsar.getBrokerService().refreshTopicToStatsMapsAsync(bundle)
+                                    .thenRun(() -> loadManager.get().setLoadReportForceUpdateFlag());
                             // Release old bundle from ownership cache. Compose on the returned future instead of
                             // discarding it, so a delayed or failed release is observed here rather than letting
                             // completionFuture complete while the release may still be in flight; a release

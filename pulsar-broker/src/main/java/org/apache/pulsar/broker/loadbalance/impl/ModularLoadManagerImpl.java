@@ -38,6 +38,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -140,6 +141,8 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
 
     // Local data for the broker this is running on.
     private LocalBrokerData localData;
+
+    private final AtomicLong reportAfterStatsUpdate = new AtomicLong();
 
     // Load data comprising data available for each broker.
     private final LoadData loadData;
@@ -1392,6 +1395,12 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
         this.loadBalancingMetrics.set(metrics);
     }
 
+    void requestReportAfterNextStatsUpdate() {
+        // A split removes the parent immediately, but the children need a fresh statistics sample.
+        long nextUpdate = pulsar.getBrokerService().getStatsUpdateSequence() + 1;
+        reportAfterStatsUpdate.accumulateAndGet(nextUpdate, Math::max);
+    }
+
     /**
      * As any broker, write the local broker data to metadata store.
      */
@@ -1404,15 +1413,19 @@ public class ModularLoadManagerImpl implements ModularLoadManager {
     public void writeBrokerDataOnZooKeeper(boolean force) {
         lock.lock();
         try {
+            // Read the sequence before sampling. getBundleStats() synchronizes with the stats update.
+            long requested = reportAfterStatsUpdate.get();
+            boolean refresh = requested != 0 && pulsar.getBrokerService().getStatsUpdateSequence() >= requested;
             updateLocalBrokerData();
 
             // Do not attempt to write if not connected
-            if (lastMetadataSessionEvent != null
-                    && lastMetadataSessionEvent.isConnected()
-                    && (needBrokerDataUpdate() || force)) {
+            if (isMetadataSessionConnected() && (needBrokerDataUpdate() || force || refresh)) {
                 localData.setLastUpdate(System.currentTimeMillis());
 
                 brokerDataLock.updateValue(localData).join();
+                if (refresh) {
+                    reportAfterStatsUpdate.compareAndSet(requested, 0);
+                }
 
                 // Clear deltas.
                 localData.cleanDeltas();

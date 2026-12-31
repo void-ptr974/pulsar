@@ -21,6 +21,7 @@ package org.apache.pulsar.broker.loadbalance.impl;
 import static java.lang.Thread.sleep;
 import static org.apache.pulsar.broker.resources.LoadBalanceResources.BROKER_TIME_AVERAGE_BASE_PATH;
 import static org.apache.pulsar.broker.resources.LoadBalanceResources.BUNDLE_DATA_BASE_PATH;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
@@ -80,6 +81,7 @@ import org.apache.pulsar.broker.loadbalance.LoadSheddingStrategy;
 import org.apache.pulsar.broker.loadbalance.ModularLoadManagerStrategy;
 import org.apache.pulsar.broker.loadbalance.ResourceUnit;
 import org.apache.pulsar.broker.loadbalance.impl.LoadManagerShared.BrokerTopicLoadingPredicate;
+import org.apache.pulsar.broker.namespace.NamespaceService;
 import org.apache.pulsar.client.admin.Namespaces;
 import org.apache.pulsar.client.admin.PulsarAdmin;
 import org.apache.pulsar.client.admin.PulsarAdminException;
@@ -105,6 +107,7 @@ import org.apache.pulsar.common.policies.data.TenantInfoImpl;
 import org.apache.pulsar.common.stats.Metrics;
 import org.apache.pulsar.common.util.ObjectMapperFactory;
 import org.apache.pulsar.common.util.PortManager;
+import org.apache.pulsar.metadata.api.GetResult;
 import org.apache.pulsar.metadata.api.MetadataCache;
 import org.apache.pulsar.metadata.api.Notification;
 import org.apache.pulsar.metadata.api.NotificationType;
@@ -170,6 +173,7 @@ public class ModularLoadManagerImplTest {
             "testBundleDataDefaultValue",
             "testBundleDataWriteStopsWhenLeadershipChangesBeforeMetadataWrite",
             "testFirstAssignmentBeforeRegistrationNotification",
+            "testLoadReportAfterBundleSplit",
             "testLoadSheddingPassesBundleNameAndCompletesAttempt",
             "testNamespaceIsolationPoliciesForPrimaryAndSecondaryBrokers",
             "testNeedBrokerDataUpdate",
@@ -296,7 +300,20 @@ public class ModularLoadManagerImplTest {
         config1.setTlsTrustCertsFilePath(CA_CERT_FILE_PATH);
         config1.setTlsCertificateFilePath(BROKER_CERT_FILE_PATH);
         config1.setTlsKeyFilePath(BROKER_KEY_FILE_PATH);
-        pulsar1 = new PulsarService(config1);
+        if (method.getName().equals("testLoadReportAfterBundleSplit")) {
+            // Drive both tasks explicitly and suppress threshold-based writes, including the temporary 1 -> 0 drop.
+            config1.setStatsUpdateInitialDelayInSecs(300);
+            config1.setLoadBalancerReportUpdateMinIntervalMillis(300_000);
+            config1.setLoadBalancerReportUpdateThresholdPercentage(100);
+            pulsar1 = new PulsarService(config1) {
+                @Override
+                public Supplier<NamespaceService> getNamespaceServiceProvider() {
+                    return () -> spy(new NamespaceService(this));
+                }
+            };
+        } else {
+            pulsar1 = new PulsarService(config1);
+        }
         pulsar1.start();
 
         primaryBrokerId = pulsar1.getBrokerId();
@@ -1138,6 +1155,64 @@ public class ModularLoadManagerImplTest {
 
         assertEquals(getField(primaryLoadManagerSpy, "unloadBundleCount"), 2L);
         assertEquals(getField(primaryLoadManagerSpy, "unloadBrokerCount"), 2L);
+    }
+
+    private GetResult readBrokerReport() throws Exception {
+        return pulsar1.getLocalMetadataStore().get(LoadManager.LOADBALANCE_BROKERS_ROOT + "/" + primaryBrokerId)
+                .get(10, TimeUnit.SECONDS).orElseThrow();
+    }
+
+    @Test
+    public void testLoadReportAfterBundleSplit() throws Exception {
+        String namespace = "tenant/split";
+        TopicName topic = TopicName.get("persistent://" + namespace + "/topic");
+        admin1.clusters().createCluster("use", ClusterData.builder()
+                .serviceUrl(pulsar1.getWebServiceAddress()).build());
+        admin1.tenants().createTenant("tenant", new TenantInfoImpl(Set.of("appid1"), Set.of("use")));
+        admin1.namespaces().createNamespace(namespace, 1);
+        var broker = pulsar1.getBrokerService();
+        var manager = pulsar1.getLoadManager().get();
+        var namespaces = pulsar1.getNamespaceService();
+        try (var producer = pulsar1.getClient().newProducer().topic(topic.toString()).create()) {
+            var parent = namespaces.getBundle(topic);
+            broker.updateRates();
+            manager.writeLoadReportOnZookeeper(true);
+            var before = readBrokerReport();
+            var reader = ObjectMapperFactory.getMapper().reader().forType(LocalBrokerData.class);
+            LocalBrokerData initial = reader.readValue(before.getValue());
+            assertThat(initial.getLastStats()).containsKey(parent.toString());
+            long version = before.getStat().getVersion();
+
+            // A stats pass while the child lookup is still in flight must not consume the refresh.
+            var lookup = new CompletableFuture<NamespaceBundle>();
+            doReturn(lookup).when(namespaces).getBundleAsync(topic);
+            admin1.namespaces().splitNamespaceBundle(namespace, parent.getBundleRange(), false,
+                    NamespaceBundleSplitAlgorithm.RANGE_EQUALLY_DIVIDE_NAME);
+            var child = namespaces.getBundle(topic);
+            broker.updateRates();
+            manager.writeLoadReportOnZookeeper();
+            assertThat(readBrokerReport().getStat().getVersion()).isEqualTo(version);
+
+            // The mapping is ready but the child has not yet been sampled.
+            lookup.complete(child);
+            manager.writeLoadReportOnZookeeper();
+            assertThat(readBrokerReport().getStat().getVersion()).isEqualTo(version);
+
+            broker.updateRates();
+            assertThat(broker.getBundleStats()).containsKey(child.toString());
+            primaryLoadManager.handleMetadataSessionEvent(SessionEvent.ConnectionLost);
+            manager.writeLoadReportOnZookeeper();
+            assertThat(readBrokerReport().getStat().getVersion()).isEqualTo(version);
+            primaryLoadManager.handleMetadataSessionEvent(SessionEvent.Reconnected);
+            manager.writeLoadReportOnZookeeper();
+            var after = readBrokerReport();
+            assertThat(after.getStat().getVersion()).isEqualTo(version + 1);
+            LocalBrokerData updated = reader.readValue(after.getValue());
+            assertThat(updated.getLastStats()).containsKey(child.toString()).doesNotContainKey(parent.toString());
+
+            manager.writeLoadReportOnZookeeper();
+            assertThat(readBrokerReport().getStat().getVersion()).isEqualTo(version + 1);
+        }
     }
 
     // Test that ModularLoadManagerImpl will determine that writing local data to ZooKeeper is necessary if certain
