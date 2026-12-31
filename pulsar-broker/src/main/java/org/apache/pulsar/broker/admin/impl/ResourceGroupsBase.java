@@ -151,17 +151,21 @@ public abstract class ResourceGroupsBase extends AdminResource {
                     internalCreateResourceGroup(rgName, rgConfig);
                 }
             } catch (Exception e) {
+                if (isNot307And4xxException(e)) {
+                    log.error()
+                            .attr("resourceGroup", rgName)
+                            .exceptionMessage(e)
+                            .log("Failed to create/update ResourceGroup");
+                }
+                throw new RestException(e);
+            }
+        } catch (Exception e) {
+            if (isNot307And4xxException(e)) {
                 log.error()
                         .attr("resourceGroup", rgName)
                         .exceptionMessage(e)
                         .log("Failed to create/update ResourceGroup");
-                throw new RestException(e);
             }
-        } catch (Exception e) {
-            log.error()
-                    .attr("resourceGroup", rgName)
-                    .exceptionMessage(e)
-                    .log("Failed to create/update ResourceGroup");
             throw new RestException(e);
         }
     }
@@ -197,15 +201,19 @@ public abstract class ResourceGroupsBase extends AdminResource {
              * walk the namespaces and make sure it is not in use.
              */
             if (internalCheckRgInUse(rgName)) {
-                throw new RestException(Response.Status.PRECONDITION_FAILED, "ResourceGroup is in use");
+                throw new RestException(Response.Status.CONFLICT, "ResourceGroup is in use");
             }
             resourceGroupResources().deleteResourceGroup(rgName);
             log.info().attr("resourceGroup", rgName).log("Deleted ResourceGroup");
+        } catch (MetadataStoreException.NotFoundException e) {
+            throw new RestException(Response.Status.NOT_FOUND, "ResourceGroup does not exist");
         } catch (Exception e) {
-            log.error()
-                    .attr("resourceGroup", rgName)
-                    .exception(e)
-                    .log("Failed to delete ResourceGroup .");
+            if (isNot307And4xxException(e)) {
+                log.error()
+                        .attr("resourceGroup", rgName)
+                        .exception(e)
+                        .log("Failed to delete ResourceGroup .");
+            }
             throw new RestException(e);
         }
     }
