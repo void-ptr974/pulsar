@@ -20,6 +20,7 @@ package org.apache.bookkeeper.mledger.impl;
 
 import com.google.common.base.MoreObjects;
 import com.google.common.collect.Range;
+import java.lang.ref.WeakReference;
 import java.util.Map;
 import org.apache.bookkeeper.client.BookKeeper;
 import org.apache.bookkeeper.mledger.AsyncCallbacks.CloseCallback;
@@ -33,6 +34,24 @@ import org.apache.pulsar.common.api.proto.CommandSubscribe;
 public class NonDurableCursorImpl extends ManagedCursorImpl {
 
     private final boolean readCompacted;
+    // A seek recreates the subscription but reuses this cursor when the reader reconnects.
+    private volatile boolean resetByTimestamp;
+    private volatile Pair<WeakReference<Object>, Long> resetReader;
+
+    public boolean wasResetFor(Object connection, long consumerId) {
+        var reader = resetReader;
+        return reader != null && reader.getLeft().refersTo(connection) && reader.getRight() == consumerId;
+    }
+
+    public boolean isResetByTimestamp() {
+        return resetByTimestamp;
+    }
+
+    public void recordReset(boolean resetByTimestamp, Object connection, long consumerId) {
+        this.resetByTimestamp = resetByTimestamp;
+        // Consumer IDs are connection-local. A cached cursor must not keep the connection alive.
+        resetReader = connection == null ? null : Pair.of(new WeakReference<>(connection), consumerId);
+    }
 
     NonDurableCursorImpl(BookKeeper bookkeeper, ManagedLedgerImpl ledger, String cursorName,
                          Position startCursorPosition, CommandSubscribe.InitialPosition initialPosition,
@@ -112,20 +131,26 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
             Map<String, Long> propertiesToUse = properties != null ? properties : getProperties();
             mdEntry = new MarkDeleteEntry(newPosition, propertiesToUse, callback, ctx,
                     alignAcknowledgeStatusAfterPersisted);
-            lastMarkDeleteEntry = mdEntry;
-            mdEntry.alignAcknowledgeStatus();
+            if (!coveredByReset(mdEntry)) {
+                lastMarkDeleteEntry = mdEntry;
+                mdEntry.alignAcknowledgeStatus();
+            } else {
+                mdEntry = null;
+            }
         } finally {
             lock.writeLock().unlock();
         }
         // it is important to advance cursor so the retention can kick in as expected.
-        ledger.onCursorMarkDeletePositionUpdated(NonDurableCursorImpl.this, mdEntry.newPosition);
+        if (mdEntry != null) {
+            notifyMarkDeletePositionUpdated(mdEntry.newPosition);
+        }
 
         callback.markDeleteComplete(ctx);
     }
 
     @Override
     public void asyncClose(CloseCallback callback, Object ctx) {
-        STATE_UPDATER.set(this, State.Closed);
+        beginClose(State.Closed);
         closeWaitingCursor();
         setInactive();
         callback.closeComplete(ctx);
@@ -142,15 +167,7 @@ public class NonDurableCursorImpl extends ManagedCursorImpl {
 
     @Override
     public void rewind() {
-        // For reading the compacted data,
-        // we couldn't reset the read position to the next valid position of the original topic.
-        // Otherwise, the remaining data in the compacted ledger will be skipped.
-        if (!readCompacted) {
-            super.rewind();
-        } else {
-            readPosition = markDeletePosition.getNext();
-            ledger.onCursorReadPositionUpdated(this, readPosition);
-        }
+        rewind(readCompacted);
     }
 
     @Override
